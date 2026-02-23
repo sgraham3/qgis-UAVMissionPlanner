@@ -6,7 +6,7 @@ from qgis.PyQt.QtWidgets import (
     QTableWidget, QTableWidgetItem, QMessageBox, QFileDialog, QTabWidget,
     QGroupBox, QFormLayout, QDoubleSpinBox, QSpinBox, QComboBox, QLabel,
     QSizePolicy, QScrollArea, QHeaderView, QToolButton, QMenu, QAction, QSpacerItem,
-    QCheckBox
+    QCheckBox, QTabBar, QStackedWidget
 )
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtGui import QColor
@@ -17,10 +17,11 @@ from qgis.core import (
     QgsVectorLayer, QgsFeature, QgsField
 )
 from qgis.PyQt.QtCore import QVariant
-from .mission_logic import Mission, MissionWaypoint, ArduPilotExporter, LitchiExporter, AltitudeMode, CameraSpecs
+from .mission_logic import Mission, MissionWaypoint, ArduPilotExporter, LitchiExporter, AltitudeMode, CameraSpecs, DroneSpecs
 from .uav_map_tool import UAVAddWaypointTool
 from .uav_polygon_tool import UAVPolygonTool
 from .survey_math import SurveyMath
+from .uav_roi_tool import UAVSetROITool
 
 class UAVMissionPlannerDockWidget(QDockWidget):
     def __init__(self, iface, parent=None):
@@ -28,65 +29,82 @@ class UAVMissionPlannerDockWidget(QDockWidget):
         self.iface = iface
         self.mission = Mission()
         self.survey_geom = None
-        self.cameras = [] 
+        self.drones = []
+        self.home_location = None
+        self.roi_location = None
         
         self.setWindowTitle("UAV Mission Planner")
         self.setMinimumWidth(350)
 
-        # Persistent RubberBand for the Survey Area
         self.area_rubberband = QgsRubberBand(self.iface.mapCanvas(), QgsWkbTypes.PolygonGeometry)
         self.area_rubberband.setColor(QColor(0, 0, 255, 60))
         self.area_rubberband.setStrokeColor(QColor(0, 0, 255, 200))
         self.area_rubberband.setWidth(2)
         
-        # Main Container
+        self.home_rubberband = QgsRubberBand(self.iface.mapCanvas(), QgsWkbTypes.PointGeometry)
+        self.home_rubberband.setColor(QColor(255, 0, 0))
+        self.home_rubberband.setWidth(2)
+
+        self.roi_rubberband = QgsRubberBand(self.iface.mapCanvas(), QgsWkbTypes.PointGeometry)
+        self.roi_rubberband.setColor(QColor(255, 255, 0))
+        self.roi_rubberband.setWidth(2)
+        
         self.main_widget = QWidget()
         self.setWidget(self.main_widget)
         self.main_layout = QVBoxLayout(self.main_widget)
         self.main_layout.setContentsMargins(0, 0, 0, 0)
         
-        # Tabs
-        self.tabs = QTabWidget()
-        self.main_layout.addWidget(self.tabs)
+        # Header with menu
+        self._init_header()
         
-        # --- TAB 1: Planning ---
-        self.tab_planning = QWidget()
-        self.tabs.addTab(self.tab_planning, "Planning")
-        self.init_planning_tab()
+        # Main Stacked Widget
+        self.stack = QStackedWidget()
+        self.main_layout.addWidget(self.stack)
         
-        # --- TAB 2: Export ---
-        self.tab_export = QWidget()
-        self.tabs.addTab(self.tab_export, "Export")
-        self.init_export_tab()
+        # Page 1: Setup
+        self.tab_setup = QWidget()
+        self.stack.addWidget(self.tab_setup)
+        self._init_setup_tab()
+        
+        # Page 2: Mission Area
+        self.tab_area = QWidget()
+        self.stack.addWidget(self.tab_area)
+        self._init_area_tab()
+        
+        # Page 3: Waypoints
+        self.tab_waypoints = QWidget()
+        self.stack.addWidget(self.tab_waypoints)
+        self._init_waypoints_tab()
         
         # Tools
         self.tool_poly = UAVPolygonTool(self.iface.mapCanvas())
         self.tool_poly.polygonCreated.connect(self.on_polygon_created)
+        self.tool_home = None
+        self.tool_roi = None
         
-        # Initial Update
+        self._connect_signals()
+        self._load_config()
         self.update_info()
 
-    def init_planning_tab(self):
-        outer_layout = QVBoxLayout(self.tab_planning)
-        outer_layout.setContentsMargins(0, 0, 0, 0)
-        
-        # Top Toolbar / Header
+    def _init_header(self):
         header_widget = QWidget()
         header_layout = QHBoxLayout(header_widget)
         header_layout.setContentsMargins(5, 5, 5, 5)
         
-        lbl_title = QLabel("<b>Mission Settings</b>")
-        header_layout.addWidget(lbl_title)
+        self.tab_bar = QTabBar()
+        self.tab_bar.addTab("Setup")
+        self.tab_bar.addTab("Mission")
+        self.tab_bar.addTab("Waypoints")
+        self.tab_bar.setCurrentIndex(0)
+        header_layout.addWidget(self.tab_bar)
         
         header_layout.addStretch()
         
-        # Hamburger Menu Button
         self.btn_menu = QToolButton()
-        self.btn_menu.setText("☰") 
-        self.btn_menu.setToolTip("Project Menu")
+        self.btn_menu.setText("☰")
+        self.btn_menu.setToolTip("Menu")
         self.btn_menu.setPopupMode(QToolButton.InstantPopup)
         
-        # Menu Actions
         self.menu_project = QMenu(self.btn_menu)
         
         action_load = QAction("Load Project", self.menu_project)
@@ -97,61 +115,79 @@ class UAVMissionPlannerDockWidget(QDockWidget):
         action_save.triggered.connect(self.save_project)
         self.menu_project.addAction(action_save)
         
+        self.menu_project.addSeparator()
+        
+        menu_export = QMenu("Export", self.menu_project)
+        
+        action_ardu = QAction("ArduPilot (.plan)", menu_export)
+        action_ardu.triggered.connect(self.export_ardupilot)
+        menu_export.addAction(action_ardu)
+        
+        action_litchi = QAction("Litchi (.csv)", menu_export)
+        action_litchi.triggered.connect(self.export_litchi)
+        menu_export.addAction(action_litchi)
+        
+        self.menu_project.addMenu(menu_export)
+        
         self.btn_menu.setMenu(self.menu_project)
         header_layout.addWidget(self.btn_menu)
         
-        outer_layout.addWidget(header_widget)
+        self.main_layout.addWidget(header_widget)
 
-        # 2. Mission Type Controls (Moved Above Tabs)
-        mission_type_grp = QGroupBox("Mission Type")
-        mission_type_layout = QFormLayout()
-
-        self.combo_mission_type = QComboBox()
-        self.combo_mission_type.addItem("Standard Grid (Polygon)", "standard")
-        self.combo_mission_type.addItem("Simple Grid (Bounding Box)", "bbox")
-        self.combo_mission_type.addItem("Double Grid (Cross Hatch)", "double")
-        mission_type_layout.addRow("Type:", self.combo_mission_type)
-
-        mission_type_grp.setLayout(mission_type_layout)
-        outer_layout.addWidget(mission_type_grp)
-
-        # 3. Scroll Area for Parameters
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(0)
-        content = QWidget()
-        scroll.setWidget(content)
-        outer_layout.addWidget(scroll)
-
-        layout = QVBoxLayout(content)
-
-        # 4. Sub-Tabs for Camera / Flight
-        self.tabs_settings = QTabWidget()
-        layout.addWidget(self.tabs_settings)
+    def _init_setup_tab(self):
+        layout = QVBoxLayout(self.tab_setup)
+        layout.setContentsMargins(5, 5, 5, 5)
         
-        # --- Tab: Camera ---
-        tab_camera = QWidget()
-        self.tabs_settings.addTab(tab_camera, "Camera")
-        layout_cam = QVBoxLayout(tab_camera)
+        lbl_settings = QLabel("Settings")
+        lbl_settings.setStyleSheet("font-weight: bold; font-size: 14px;")
+        layout.addWidget(lbl_settings)
         
-        # Camera Settings
-        self.grp_cam = QGroupBox("Camera / Sensor")
+        tabs = QTabWidget()
+        layout.addWidget(tabs)
+
+        # Drone Tab
+        tab_drone = QWidget()
+        tabs.addTab(tab_drone, "Drone")
+        drone_layout = QVBoxLayout(tab_drone)
+
+        grp_drone = QGroupBox("Drone Model")
+        form = QFormLayout()
+        
+        self.combo_drone = QComboBox()
+        form.addRow("Model:", self.combo_drone)
+        
+        self.spin_battery_capacity = QSpinBox()
+        self.spin_battery_capacity.setRange(0, 50000)
+        self.spin_battery_capacity.setValue(5000)
+        self.spin_battery_capacity.setSuffix(" mAh")
+        form.addRow("Battery:", self.spin_battery_capacity)
+        
+        self.spin_flight_time = QSpinBox()
+        self.spin_flight_time.setRange(0, 120)
+        self.spin_flight_time.setValue(30)
+        self.spin_flight_time.setSuffix(" min")
+        form.addRow("Flight Time:", self.spin_flight_time)
+        
+        grp_drone.setLayout(form)
+        drone_layout.addWidget(grp_drone)
+
+        grp_camera = QGroupBox("Camera / Sensor")
         form_cam = QFormLayout()
-        
-        self.combo_camera = QComboBox()
-        form_cam.addRow("Select Camera:", self.combo_camera)
         
         self.spin_sensor_w = QDoubleSpinBox()
         self.spin_sensor_w.setValue(13.2)
+        self.spin_sensor_w.setDecimals(2)
         form_cam.addRow("Sensor W (mm):", self.spin_sensor_w)
         
         self.spin_sensor_h = QDoubleSpinBox()
         self.spin_sensor_h.setValue(8.8)
+        self.spin_sensor_h.setDecimals(2)
         form_cam.addRow("Sensor H (mm):", self.spin_sensor_h)
         
         self.spin_focal = QDoubleSpinBox()
         self.spin_focal.setValue(8.8)
-        form_cam.addRow("Focal Len (mm):", self.spin_focal)
+        self.spin_focal.setDecimals(2)
+        form_cam.addRow("Focal (mm):", self.spin_focal)
         
         self.spin_img_w = QSpinBox()
         self.spin_img_w.setRange(0, 10000)
@@ -163,17 +199,16 @@ class UAVMissionPlannerDockWidget(QDockWidget):
         self.spin_img_h.setValue(3648)
         form_cam.addRow("Image H (px):", self.spin_img_h)
         
-        self.grp_cam.setLayout(form_cam)
-        layout_cam.addWidget(self.grp_cam)
-        layout_cam.addStretch() 
-        
-        # --- Tab: Flight ---
+        grp_camera.setLayout(form_cam)
+        drone_layout.addWidget(grp_camera)
+        drone_layout.addStretch()
+
+        # Flight Tab
         tab_flight = QWidget()
-        self.tabs_settings.addTab(tab_flight, "Flight")
-        layout_flight = QVBoxLayout(tab_flight)
-        
-        # Flight Settings
-        self.grp_flight = QGroupBox("Flight Parameters")
+        tabs.addTab(tab_flight, "Flight")
+        flight_layout = QVBoxLayout(tab_flight)
+
+        grp_flight = QGroupBox("Flight Parameters")
         form_flight = QFormLayout()
         
         self.spin_alt = QDoubleSpinBox()
@@ -190,16 +225,14 @@ class UAVMissionPlannerDockWidget(QDockWidget):
         self.spin_overlap_front.setRange(0, 99)
         self.spin_overlap_front.setValue(70)
         form_flight.addRow("Front Overlap (%):", self.spin_overlap_front)
-
+        
         self.spin_angle = QSpinBox()
         self.spin_angle.setRange(0, 360)
         self.spin_angle.setValue(0)
         self.spin_angle.setEnabled(False)
         
-        self.chk_auto_angle = QCheckBox()
+        self.chk_auto_angle = QCheckBox("Auto-detect")
         self.chk_auto_angle.setChecked(True)
-        self.chk_auto_angle.setText("Auto-detect")
-        self.chk_auto_angle.toggled.connect(self.on_auto_angle_toggled)
         
         angle_row = QHBoxLayout()
         angle_row.addWidget(self.spin_angle)
@@ -208,56 +241,184 @@ class UAVMissionPlannerDockWidget(QDockWidget):
         
         self.combo_dem = QComboBox()
         self.combo_dem.addItem("None (Flat)", None)
-        self.populate_dem_layers()
         form_flight.addRow("DEM Layer:", self.combo_dem)
         
-        self.grp_flight.setLayout(form_flight)
-        layout_flight.addWidget(self.grp_flight)
-        layout_flight.addStretch() 
+        grp_flight.setLayout(form_flight)
+        flight_layout.addWidget(grp_flight)
+        flight_layout.addStretch()
+
+        # Actions Tab
+        tab_actions = QWidget()
+        tabs.addTab(tab_actions, "Actions")
+        actions_layout = QVBoxLayout(tab_actions)
         
-        # --- Bottom Area (Info & Actions) ---
-        bottom_widget = QWidget()
-        bottom_layout = QVBoxLayout(bottom_widget)
-        bottom_layout.setContentsMargins(5, 5, 5, 5)
+        grp_actions = QGroupBox("Camera Actions")
+        form = QFormLayout()
         
-        # Info
-        self.lbl_info = QLabel("GSD: N/A")
-        bottom_layout.addWidget(self.lbl_info)
+        # Stay For
+        stay_row = QHBoxLayout()
+        self.chk_stay = QCheckBox()
+        self.spin_stay_time = QDoubleSpinBox()
+        self.spin_stay_time.setRange(0, 60)
+        self.spin_stay_time.setValue(0)
+        self.spin_stay_time.setSuffix(" sec")
+        self.spin_stay_time.setEnabled(False)
+        self.chk_stay.toggled.connect(self.spin_stay_time.setEnabled)
+        stay_row.addWidget(self.chk_stay)
+        stay_row.addWidget(self.spin_stay_time)
+        stay_row.addStretch()
+        form.addRow("Stay For:", stay_row)
         
-        # Actions
+        # Auto-trigger
+        self.chk_auto_trigger = QCheckBox("Auto-trigger by distance")
+        self.chk_auto_trigger.setChecked(True)
+        form.addRow("Take Photo:", self.chk_auto_trigger)
+        
+        # Start/Stop Recording
+        rec_row = QHBoxLayout()
+        self.chk_start_rec = QCheckBox("Start")
+        self.chk_stop_rec = QCheckBox("Stop")
+        rec_row.addWidget(self.chk_start_rec)
+        rec_row.addWidget(self.chk_stop_rec)
+        rec_row.addStretch()
+        form.addRow("Recording:", rec_row)
+        
+        # Rotate Aircraft
+        heading_row = QHBoxLayout()
+        self.chk_heading = QCheckBox()
+        self.spin_heading = QSpinBox()
+        self.spin_heading.setRange(0, 360)
+        self.spin_heading.setValue(0)
+        self.spin_heading.setSuffix("°")
+        self.spin_heading.setEnabled(False)
+        self.chk_heading.toggled.connect(self.spin_heading.setEnabled)
+        heading_row.addWidget(self.chk_heading)
+        heading_row.addWidget(self.spin_heading)
+        heading_row.addStretch()
+        form.addRow("Heading:", heading_row)
+        
+        # Tilt Camera
+        gimbal_row = QHBoxLayout()
+        self.spin_gimbal_pitch = QSpinBox()
+        self.spin_gimbal_pitch.setRange(-90, 0)
+        self.spin_gimbal_pitch.setValue(-90)
+        self.spin_gimbal_pitch.setSuffix("°")
+        gimbal_row.addWidget(self.spin_gimbal_pitch)
+        gimbal_row.addStretch()
+        form.addRow("Gimbal Pitch:", gimbal_row)
+        
+        # ROI
+        roi_row = QHBoxLayout()
+        self.btn_set_roi = QPushButton("Set ROI")
+        self.lbl_roi_status = QLabel("Not set")
+        roi_row.addWidget(self.btn_set_roi)
+        roi_row.addWidget(self.lbl_roi_status)
+        roi_row.addStretch()
+        form.addRow("ROI:", roi_row)
+        
+        grp_actions.setLayout(form)
+        actions_layout.addWidget(grp_actions)
+        actions_layout.addStretch()
+
+
+    def _init_area_tab(self):
+        layout = QVBoxLayout(self.tab_area)
+        layout.setContentsMargins(5, 5, 5, 5)
+        
+        # Mission Type
+        grp_type = QGroupBox("Mission Type")
+        form_type = QFormLayout()
+        self.combo_mission_type = QComboBox()
+        self.combo_mission_type.addItem("Standard Grid", "standard")
+        self.combo_mission_type.addItem("Bounding Box Grid", "bbox")
+        self.combo_mission_type.addItem("Double Grid (Cross Hatch)", "double")
+        form_type.addRow("Type:", self.combo_mission_type)
+        grp_type.setLayout(form_type)
+        layout.addWidget(grp_type)
+        
+        # Survey Area
+        grp_area = QGroupBox("Survey Area")
+        area_layout = QVBoxLayout()
+        
         draw_row = QHBoxLayout()
         self.btn_draw_area = QPushButton("Draw Area")
-        self.btn_draw_area.setToolTip("Click to draw survey area on map")
-        self.btn_draw_area.clicked.connect(self.start_drawing_area)
+        self.btn_draw_area.setToolTip("Draw survey area on map")
         draw_row.addWidget(self.btn_draw_area)
         
-        self.btn_from_layer = QPushButton("From Selection")
+        self.btn_from_layer = QPushButton("From Layer")
         self.btn_from_layer.setToolTip("Use selected polygon from active layer")
-        self.btn_from_layer.clicked.connect(self.set_area_from_layer)
         draw_row.addWidget(self.btn_from_layer)
         
         self.btn_clear_area = QPushButton("Clear")
-        self.btn_clear_area.clicked.connect(self.clear_survey_area)
-        self.btn_clear_area.setMaximumWidth(50)
         draw_row.addWidget(self.btn_clear_area)
         
-        bottom_layout.addLayout(draw_row)
+        area_layout.addLayout(draw_row)
+        self.lbl_area_status = QLabel("No area defined")
+        area_layout.addWidget(self.lbl_area_status)
+        grp_area.setLayout(area_layout)
+        layout.addWidget(grp_area)
         
+        # Home Position
+        grp_home = QGroupBox("Home Position")
+        home_layout = QHBoxLayout()
+        self.lbl_home = QLabel("Not set")
+        self.btn_set_home = QPushButton("Set Home")
+        home_layout.addWidget(self.lbl_home)
+        home_layout.addWidget(self.btn_set_home)
+        grp_home.setLayout(home_layout)
+        layout.addWidget(grp_home)
+        
+        # Info
+        self.lbl_info = QLabel("GSD: N/A")
+        layout.addWidget(self.lbl_info)
+        
+        layout.addStretch()
+        
+        # Generate Button
         self.btn_gen_grid = QPushButton("Generate Mission")
-        self.btn_gen_grid.clicked.connect(self.generate_grid)
-        bottom_layout.addWidget(self.btn_gen_grid)
-        
-        outer_layout.addWidget(bottom_widget)
+        layout.addWidget(self.btn_gen_grid)
 
-        # Connect signals
-        self.spin_alt.valueChanged.connect(self.update_info)
-        self.spin_focal.valueChanged.connect(self.update_info)
-        self.spin_overlap_front.valueChanged.connect(self.update_info)
+    def _init_waypoints_tab(self):
+        layout = QVBoxLayout(self.tab_waypoints)
+        layout.setContentsMargins(5, 5, 5, 5)
+        
+        self.table = QTableWidget()
+        self.table.setColumnCount(3)
+        self.table.setHorizontalHeaderLabels(["Lat", "Lon", "Alt"])
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        layout.addWidget(self.table)
+        
+        self.lbl_stats = QLabel("No mission generated.")
+        layout.addWidget(self.lbl_stats)
+
+    def _connect_signals(self):
+        self.tab_bar.currentChanged.connect(self.stack.setCurrentIndex)
+        
+        # Setup Tab
+        self.combo_drone.currentIndexChanged.connect(self.on_drone_changed)
+        self.spin_battery_capacity.valueChanged.connect(self.update_mission_battery)
+        self.spin_flight_time.valueChanged.connect(self.update_mission_battery)
         self.spin_sensor_w.valueChanged.connect(self.update_info)
         self.spin_sensor_h.valueChanged.connect(self.update_info)
-        self.combo_camera.currentIndexChanged.connect(self.on_camera_changed)
-        
-        self.load_cameras()
+        self.spin_focal.valueChanged.connect(self.update_info)
+        self.spin_alt.valueChanged.connect(self.update_info)
+        self.spin_overlap_front.valueChanged.connect(self.update_info)
+        self.chk_auto_angle.toggled.connect(self.on_auto_angle_toggled)
+        self.btn_set_roi.clicked.connect(self.start_setting_roi)
+
+        # Area Tab
+        self.btn_draw_area.clicked.connect(self.start_drawing_area)
+        self.btn_from_layer.clicked.connect(self.set_area_from_layer)
+        self.btn_clear_area.clicked.connect(self.clear_survey_area)
+        self.btn_set_home.clicked.connect(self.start_setting_home)
+        self.btn_gen_grid.clicked.connect(self.generate_grid)
+
+    def _load_config(self):
+        self.load_drones()
+        self.populate_dem_layers()
+
+
+
 
     def save_project(self):
         filename, _ = QFileDialog.getSaveFileName(self, "Save Project", "", "JSON Files (*.json)")
@@ -265,13 +426,15 @@ class UAVMissionPlannerDockWidget(QDockWidget):
             return
             
         data = {
-            "camera": {
+            "drone": {
                 "sensor_w": self.spin_sensor_w.value(),
                 "sensor_h": self.spin_sensor_h.value(),
                 "focal": self.spin_focal.value(),
                 "img_w": self.spin_img_w.value(),
                 "img_h": self.spin_img_h.value(),
-                "index": self.combo_camera.currentIndex()
+                "battery_mah": self.spin_battery_capacity.value(),
+                "flight_time_min": self.spin_flight_time.value(),
+                "index": self.combo_drone.currentIndex()
             },
             "flight": {
                 "altitude": self.spin_alt.value(),
@@ -280,11 +443,24 @@ class UAVMissionPlannerDockWidget(QDockWidget):
                 "angle": self.spin_angle.value(),
                 "dem_index": self.combo_dem.currentIndex(),
                 "mission_type_idx": self.combo_mission_type.currentIndex()
+            },
+            "actions": {
+                "gimbal_pitch": self.spin_gimbal_pitch.value(),
+                "auto_trigger": self.chk_auto_trigger.isChecked(),
+                "roi_location": self.roi_location,
+                "stay_enabled": self.chk_stay.isChecked(),
+                "stay_time": self.spin_stay_time.value(),
+                "start_recording": self.chk_start_rec.isChecked(),
+                "stop_recording": self.chk_stop_rec.isChecked(),
+                "heading_enabled": self.chk_heading.isChecked(),
+                "heading_value": self.spin_heading.value()
             }
         }
         
         if self.survey_geom:
             data["survey_geom_wkt"] = self.survey_geom.asWkt()
+        if self.home_location:
+            data["home_location"] = list(self.home_location)
             
         try:
             with open(filename, 'w') as f:
@@ -302,15 +478,17 @@ class UAVMissionPlannerDockWidget(QDockWidget):
             with open(filename, 'r') as f:
                 data = json.load(f)
             
-            # Restore Camera
-            cam = data.get("camera", {})
-            self.spin_sensor_w.setValue(cam.get("sensor_w", 13.2))
-            self.spin_sensor_h.setValue(cam.get("sensor_h", 8.8))
-            self.spin_focal.setValue(cam.get("focal", 8.8))
-            self.spin_img_w.setValue(cam.get("img_w", 5472))
-            self.spin_img_h.setValue(cam.get("img_h", 3648))
-            if "index" in cam and cam["index"] < self.combo_camera.count():
-                self.combo_camera.setCurrentIndex(cam["index"])
+            # Restore Drone/Camera (support both old and new format)
+            drone = data.get("drone", data.get("camera", {}))
+            self.spin_sensor_w.setValue(drone.get("sensor_w", 13.2))
+            self.spin_sensor_h.setValue(drone.get("sensor_h", 8.8))
+            self.spin_focal.setValue(drone.get("focal", 8.8))
+            self.spin_img_w.setValue(drone.get("img_w", 5472))
+            self.spin_img_h.setValue(drone.get("img_h", 3648))
+            self.spin_battery_capacity.setValue(drone.get("battery_mah", 5000))
+            self.spin_flight_time.setValue(drone.get("flight_time_min", 30))
+            if "index" in drone and drone["index"] < self.combo_drone.count():
+                self.combo_drone.setCurrentIndex(drone["index"])
                 
             # Restore Flight
             flight = data.get("flight", {})
@@ -324,118 +502,187 @@ class UAVMissionPlannerDockWidget(QDockWidget):
             # Restore Mission Type Dropdown
             if "mission_type_idx" in flight and flight["mission_type_idx"] < self.combo_mission_type.count():
                 self.combo_mission_type.setCurrentIndex(flight["mission_type_idx"])
-            # Fallback for old save files using booleans (optional but good practice)
             elif "cross_grid" in flight and flight["cross_grid"]:
-                self.combo_mission_type.setCurrentIndex(2) # Double
+                self.combo_mission_type.setCurrentIndex(2)
             elif "bbox" in flight and flight["bbox"]:
-                self.combo_mission_type.setCurrentIndex(1) # BBox
-                
+                self.combo_mission_type.setCurrentIndex(1)
+
+            # Restore Actions
+            actions = data.get("actions", {})
+            self.spin_gimbal_pitch.setValue(actions.get("gimbal_pitch", -90))
+            self.chk_auto_trigger.setChecked(actions.get("auto_trigger", True))
+            self.chk_stay.setChecked(actions.get("stay_enabled", False))
+            self.spin_stay_time.setValue(actions.get("stay_time", 0))
+            self.chk_start_rec.setChecked(actions.get("start_recording", False))
+            self.chk_stop_rec.setChecked(actions.get("stop_recording", False))
+            self.chk_heading.setChecked(actions.get("heading_enabled", False))
+            self.spin_heading.setValue(actions.get("heading_value", 0))
+            self.roi_location = actions.get("roi_location")
+            if self.roi_location:
+                self.lbl_roi_status.setText(f"{self.roi_location[0]:.6f}, {self.roi_location[1]:.6f}")
+                # Show roi marker on map
+                canvas_crs = self.iface.mapCanvas().mapSettings().destinationCrs()
+                wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+                if canvas_crs.authid() != wgs84.authid():
+                    transform = QgsCoordinateTransform(wgs84, canvas_crs, QgsProject.instance())
+                    pt = transform.transform(QgsPointXY(self.roi_location[1], self.roi_location[0]))
+                    self.roi_rubberband.reset(QgsWkbTypes.PointGeometry)
+                    self.roi_rubberband.addPoint(pt, True)
+                    self.roi_rubberband.show()
+                else:
+                    self.roi_rubberband.reset(QgsWkbTypes.PointGeometry)
+                    self.roi_rubberband.addPoint(QgsPointXY(self.roi_location[1], self.roi_location[0]), True)
+                    self.roi_rubberband.show()
+
             # Restore Geometry
             wkt = data.get("survey_geom_wkt")
             if wkt:
                 geom = QgsGeometry.fromWkt(wkt)
-                self.on_polygon_created(geom) # Reuse layer creation logic
+                self.on_polygon_created(geom)
             else:
                 self.clear_survey_area()
+            
+            # Restore Home Location
+            home = data.get("home_location")
+            if home and len(home) >= 3:
+                self.home_location = tuple(home)
+                self.mission.home_location = self.home_location
+                self.lbl_home.setText(f"{home[0]:.6f}, {home[1]:.6f}")
+                # Show home marker on map
+                canvas_crs = self.iface.mapCanvas().mapSettings().destinationCrs()
+                wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+                if canvas_crs.authid() != wgs84.authid():
+                    transform = QgsCoordinateTransform(wgs84, canvas_crs, QgsProject.instance())
+                    pt = transform.transform(QgsPointXY(home[1], home[0]))
+                    self.home_rubberband.reset(QgsWkbTypes.PointGeometry)
+                    self.home_rubberband.addPoint(pt, True)
+                    self.home_rubberband.show()
+                else:
+                    self.home_rubberband.reset(QgsWkbTypes.PointGeometry)
+                    self.home_rubberband.addPoint(QgsPointXY(home[1], home[0]), True)
+                    self.home_rubberband.show()
                 
             QMessageBox.information(self, "Loaded", "Project loaded successfully.")
             
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Could not load project: {str(e)}")
 
-    def load_cameras(self):
-        xml_path = os.path.join(os.path.dirname(__file__), 'cameras.xml')
+    def load_drones(self):
+        xml_path = os.path.join(os.path.dirname(__file__), 'drones.xml')
         if not os.path.exists(xml_path):
             return
         try:
-            tree = ET.parse(xml_path)
-            root = tree.getroot()
-            self.cameras = []
-            for cam_elem in root.findall('Camera'):
-                name = cam_elem.find('name').text
-                def get_float(tag):
-                    elem = cam_elem.find(tag)
-                    return float(elem.text) if (elem is not None and elem.text) else 0.0
-                def get_int(tag):
-                    elem = cam_elem.find(tag)
-                    return int(float(elem.text)) if (elem is not None and elem.text) else 0
-                focal = get_float('flen')
-                img_w = get_int('imgw')
-                img_h = get_int('imgh')
-                sen_w = get_float('senw')
-                sen_h = get_float('senh')
-                cam = CameraSpecs(name, sen_w, sen_h, focal, img_w, img_h)
-                self.cameras.append(cam)
-            self.combo_camera.clear()
-            for cam in self.cameras:
-                self.combo_camera.addItem(cam.name, cam)
+            self.drones = DroneSpecs.load_drones(xml_path)
+            self.combo_drone.clear()
+            for drone in self.drones:
+                self.combo_drone.addItem(drone.name, drone)
+            if self.drones:
+                for i, drone in enumerate(self.drones):
+                    if "Mavic 3" in drone.name:
+                        self.combo_drone.setCurrentIndex(i)
+                        break
         except Exception as e:
-            print(f"Error loading cameras: {e}")
+            print(f"Error loading drones: {e}")
 
-    def on_camera_changed(self, index):
-        if index < 0 or index >= len(self.cameras): return
-        cam = self.combo_camera.currentData()
-        if cam:
+    def on_drone_changed(self, index):
+        if index < 0 or index >= len(self.drones): 
+            return
+        drone = self.combo_drone.currentData()
+        if drone:
             self.spin_sensor_w.blockSignals(True)
             self.spin_sensor_h.blockSignals(True)
             self.spin_focal.blockSignals(True)
             self.spin_img_w.blockSignals(True)
             self.spin_img_h.blockSignals(True)
-            self.spin_sensor_w.setValue(cam.sensor_width)
-            self.spin_sensor_h.setValue(cam.sensor_height)
-            self.spin_focal.setValue(cam.focal_length)
-            self.spin_img_w.setValue(cam.image_width)
-            self.spin_img_h.setValue(cam.image_height)
+            self.spin_battery_capacity.blockSignals(True)
+            self.spin_flight_time.blockSignals(True)
+            
+            self.spin_sensor_w.setValue(drone.sensor_width)
+            self.spin_sensor_h.setValue(drone.sensor_height)
+            self.spin_focal.setValue(drone.focal_length)
+            self.spin_img_w.setValue(drone.image_width)
+            self.spin_img_h.setValue(drone.image_height)
+            self.spin_battery_capacity.setValue(drone.battery_capacity_mah)
+            self.spin_flight_time.setValue(drone.flight_time_min)
+            
             self.spin_sensor_w.blockSignals(False)
             self.spin_sensor_h.blockSignals(False)
             self.spin_focal.blockSignals(False)
             self.spin_img_w.blockSignals(False)
             self.spin_img_h.blockSignals(False)
+            self.spin_battery_capacity.blockSignals(False)
+            self.spin_flight_time.blockSignals(False)
+            
             self.update_info()
+            self.update_mission_battery()
 
-    def init_export_tab(self):
-        layout = QVBoxLayout(self.tab_export)
+    def update_mission_battery(self):
+        self.mission.flight_time_per_battery = self.spin_flight_time.value()
+        self.mission.battery_capacity_mah = self.spin_battery_capacity.value()
 
-        # 1. Header with Hamburger Menu
-        header_widget = QWidget()
-        header_layout = QHBoxLayout(header_widget)
-        header_layout.setContentsMargins(5, 5, 5, 5)
+    def start_setting_home(self):
+        self.btn_set_home.setText("Click Map...")
+        self.tool_home = UAVAddWaypointTool(self.iface.mapCanvas())
+        self.tool_home.waypointCreated.connect(self.on_home_set)
+        self.iface.mapCanvas().setMapTool(self.tool_home)
 
-        lbl_title = QLabel("<b>Mission Review</b>")
-        header_layout.addWidget(lbl_title)
+    def on_home_set(self, map_x, map_y):
+        canvas_crs = self.iface.mapCanvas().mapSettings().destinationCrs()
+        wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+        if canvas_crs.authid() != wgs84.authid():
+            transform = QgsCoordinateTransform(canvas_crs, wgs84, QgsProject.instance())
+            pt = transform.transform(QgsPointXY(map_x, map_y))
+            lon, lat = pt.x(), pt.y()
+        else:
+            lon, lat = map_x, map_y
+        
+        alt = self.spin_alt.value()
+        self.home_location = (lat, lon, alt)
+        self.mission.home_location = self.home_location
+        
+        self.lbl_home.setText(f"{lat:.6f}, {lon:.6f}")
+        self.btn_set_home.setText("Set Home")
+        
+        self.home_rubberband.reset(QgsWkbTypes.PointGeometry)
+        self.home_rubberband.addPoint(QgsPointXY(map_x, map_y), True)
+        self.home_rubberband.show()
+        
+        self.iface.mapCanvas().unsetMapTool(self.tool_home)
+        self.tool_home = None
 
-        header_layout.addStretch()
 
-        self.btn_export_menu = QToolButton()
-        self.btn_export_menu.setText("☰")
-        self.btn_export_menu.setToolTip("Export mission to ArduPilot or Litchi formats")
-        self.btn_export_menu.setPopupMode(QToolButton.InstantPopup)
 
-        self.menu_export = QMenu(self.btn_export_menu)
-        action_ardu = QAction("Export ArduPilot (.plan)", self.menu_export)
-        action_ardu.triggered.connect(self.export_ardupilot)
-        self.menu_export.addAction(action_ardu)
+    def start_setting_roi(self):
+        self.btn_set_roi.setText("Click Map...")
+        self.tool_roi = UAVSetROITool(self.iface.mapCanvas())
+        self.tool_roi.roiSet.connect(self.on_roi_set)
+        self.iface.mapCanvas().setMapTool(self.tool_roi)
 
-        action_litchi = QAction("Export Litchi (.csv)", self.menu_export)
-        action_litchi.triggered.connect(self.export_litchi)
-        self.menu_export.addAction(action_litchi)
+    def on_roi_set(self, map_x, map_y):
+        canvas_crs = self.iface.mapCanvas().mapSettings().destinationCrs()
+        wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+        if canvas_crs.authid() != wgs84.authid():
+            transform = QgsCoordinateTransform(canvas_crs, wgs84, QgsProject.instance())
+            pt = transform.transform(QgsPointXY(map_x, map_y))
+            lon, lat = pt.x(), pt.y()
+        else:
+            lon, lat = map_x, map_y
+        
+        self.roi_location = (lat, lon, 0) # Assume ROI is at ground level
+        self.mission.roi_location = self.roi_location
+        
+        self.lbl_roi_status.setText(f"{lat:.6f}, {lon:.6f}")
+        self.btn_set_roi.setText("Set ROI")
+        
+        self.roi_rubberband.reset(QgsWkbTypes.PointGeometry)
+        self.roi_rubberband.addPoint(QgsPointXY(map_x, map_y), True)
+        self.roi_rubberband.show()
+        
+        self.iface.mapCanvas().unsetMapTool(self.tool_roi)
+        self.tool_roi = None
 
-        self.btn_export_menu.setMenu(self.menu_export)
-        header_layout.addWidget(self.btn_export_menu)
 
-        layout.addWidget(header_widget)
 
-        # 2. Table
-        self.table = QTableWidget()
-        self.table.setColumnCount(3)
-        self.table.setHorizontalHeaderLabels(["Lat", "Lon", "Alt"])
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.Stretch)
-        layout.addWidget(self.table)
-
-        # 3. Stats
-        self.lbl_stats = QLabel("No mission generated.")
-        layout.addWidget(self.lbl_stats)
 
     def populate_dem_layers(self):
         project = QgsProject.instance()
@@ -509,20 +756,37 @@ class UAVMissionPlannerDockWidget(QDockWidget):
         
     def clear_survey_area(self):
         self.survey_geom = None
-        self.area_rubberband.reset() 
+        self.home_location = None
+        self.roi_location = None
+        
+        self.area_rubberband.reset(QgsWkbTypes.PolygonGeometry)
+        self.area_rubberband.hide()
+        self.home_rubberband.reset(QgsWkbTypes.PointGeometry)
+        self.home_rubberband.hide()
+        self.roi_rubberband.reset(QgsWkbTypes.PointGeometry)
+        self.roi_rubberband.hide()
+        
+        self.lbl_home.setText("Not set")
+        self.lbl_roi_status.setText("Not set")
+        
         self.tool_poly.reset()
         self.iface.mapCanvas().unsetMapTool(self.tool_poly)
         
-        # Also clear the scratch layer if it exists
         project = QgsProject.instance()
-        layers = project.mapLayersByName("UAV Survey Area")
-        if layers:
-            layer = layers[0]
-            layer.startEditing()
-            layer.deleteFeatures([f.id() for f in layer.getFeatures()])
-            layer.commitChanges()
-            layer.triggerRepaint()
-            
+        for layer_name in ["UAV Survey Area", "UAV Waypoints"]:
+            layers = project.mapLayersByName(layer_name)
+            if layers:
+                layer = layers[0]
+                layer.startEditing()
+                layer.deleteFeatures([f.id() for f in layer.getFeatures()])
+                layer.commitChanges()
+                layer.triggerRepaint()
+        
+        self.mission.waypoints = []
+        self.refresh_table()
+        self.lbl_stats.setText("No mission generated.")
+        
+        self.iface.mapCanvas().refresh()
         QMessageBox.information(self, "Cleared", "Survey area cleared.")
         
     def on_polygon_created(self, geom):
@@ -616,7 +880,15 @@ class UAVMissionPlannerDockWidget(QDockWidget):
                 QMessageBox.warning(self, "Error", f"Invalid spacing calculated.\n\n{debug_msg}\n\nCheck camera settings (focal length must be > 0).")
                 return
                 
-            self.mission.photo_interval_dist = spacing_front
+            self.mission.gimbal_pitch = self.spin_gimbal_pitch.value()
+            self.mission.stay_time = self.spin_stay_time.value() if self.chk_stay.isChecked() else 0
+            self.mission.start_recording = self.chk_start_rec.isChecked()
+            self.mission.stop_recording = self.chk_stop_rec.isChecked()
+            self.mission.fixed_heading = self.spin_heading.value() if self.chk_heading.isChecked() else None
+            if self.chk_auto_trigger.isChecked():
+                self.mission.photo_interval_dist = spacing_front
+            else:
+                self.mission.photo_interval_dist = 0
 
             canvas_crs = self.iface.mapCanvas().mapSettings().destinationCrs()
             waypoints = SurveyMath.generate_grid(
@@ -633,6 +905,12 @@ class UAVMissionPlannerDockWidget(QDockWidget):
             QMessageBox.critical(self, "Error", f"Failed to generate grid: {str(e)}")
             return
         self.mission.waypoints = waypoints
+        self.mission.flight_time_per_battery = self.spin_flight_time.value()
+        self.mission.battery_capacity_mah = self.spin_battery_capacity.value()
+        self.mission.flight_speed = 5.0
+        
+        if self.home_location:
+            self.mission.home_location = self.home_location
 
         # Create Waypoints Layer
         project = QgsProject.instance()
@@ -678,13 +956,32 @@ class UAVMissionPlannerDockWidget(QDockWidget):
 
         self.refresh_table()
         stats = self.mission.calculate_stats()
+        battery = self.mission.calculate_battery_requirements()
         dist_km = stats['distance_m'] / 1000
         time_min = stats['flight_time_s'] / 60
-        self.lbl_stats.setText(
-            f"Waypoints: {len(waypoints)} | Distance: {dist_km:.2f} km | "
-            f"Time: {time_min:.1f} min | Photos: ~{stats['photo_count']}"
+        batteries_needed = battery['batteries_needed']
+        
+        stats_text = (
+            f"Waypoints: {len(waypoints)}\n"
+            f"Distance: {dist_km:.2f} km\n"
+            f"Flight Time: {time_min:.1f} min\n"
+            f"Photos: ~{stats['photo_count']}\n"
+            f"─────────────────\n"
+            f"Battery: {self.spin_battery_capacity.value()} mAh\n"
+            f"Flight time/battery: {self.spin_flight_time.value()} min\n"
+            f"Batteries needed: {batteries_needed}"
         )
-        self.tabs.setCurrentIndex(1)
+        
+        if batteries_needed > 1:
+            swap_info = ", ".join([f"WP{idx}" for idx in battery['swap_points']])
+            stats_text += f"\nSwap points: {swap_info}"
+        
+        if not self.home_location:
+            stats_text += "\n⚠️ Home position not set"
+        
+        self.lbl_stats.setText(stats_text)
+        self.stack.setCurrentIndex(1)
+        self.tab_bar.setCurrentIndex(1)
         QMessageBox.information(self, "Generated", f"Mission generated with {len(waypoints)} waypoints.")
 
     def refresh_table(self):
